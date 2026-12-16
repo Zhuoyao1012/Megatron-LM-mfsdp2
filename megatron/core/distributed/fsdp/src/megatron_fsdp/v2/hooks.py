@@ -305,6 +305,7 @@ def mfsdp_post_backward_final_callback(root_module: nn.Module):
     # ---- clear fine-grained pre-backward flags -------------------------
     for module in ctx.forward_order:
         module._fsdp_pre_backward_done = False
+        module.post_backward_issued = False
 
     # ---- trace → optimized transition (first micro-batch only) --------
     if isinstance(ctx.bucket_allocator, TracePoolAllocator):

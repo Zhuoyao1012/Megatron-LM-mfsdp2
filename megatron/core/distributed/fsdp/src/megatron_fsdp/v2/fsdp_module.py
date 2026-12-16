@@ -71,6 +71,34 @@ def _select_unshard_stream(ctx, *, async_op: bool):
     return caller_stream, stream
 
 
+def _build_prefetch_units(
+    named_forward_modules: List[Tuple[str, "FSDPModule"]],
+) -> Tuple[List[List["FSDPModule"]], Dict[int, int]]:
+    """Group ``(name, FSDPModule)`` pairs into logical tree-aware prefetch units.
+
+    The root module (``name == ""``) forms its own singleton unit.  Each
+    top-level non-root FSDPModule starts a new unit that also absorbs any
+    nested descendant FSDPModules whose dotted name starts with
+    ``f"{cur_unit_prefix}."``.
+    """
+    unit_list: List[List["FSDPModule"]] = []
+    module_to_unit_idx: Dict[int, int] = {}
+    cur_unit_prefix: Optional[str] = None
+    for name, child in named_forward_modules:
+        if name == "":
+            unit_list.append([child])
+            module_to_unit_idx[id(child)] = len(unit_list) - 1
+            cur_unit_prefix = None
+        elif cur_unit_prefix is not None and name.startswith(cur_unit_prefix + "."):
+            unit_list[-1].append(child)
+            module_to_unit_idx[id(child)] = len(unit_list) - 1
+        else:
+            unit_list.append([child])
+            module_to_unit_idx[id(child)] = len(unit_list) - 1
+            cur_unit_prefix = name
+    return unit_list, module_to_unit_idx
+
+
 class _FSDPState:
     """
     Internal state for FSDP module tracking.
@@ -218,6 +246,12 @@ class _FSDPRootContext:
     _reversed_order: List["FSDPModule"] = field(default_factory=list)
     """``list(reversed(forward_order))`` — precomputed backward processing order."""
 
+    unit_list: List[List["FSDPModule"]] = field(default_factory=list)
+    """Logical prefetch units grouped by top-level non-root FSDPModule subtree."""
+
+    module_to_unit_idx: Dict[int, int] = field(default_factory=dict)
+    """Mapping from ``id(FSDPModule)`` to its index in ``unit_list``."""
+
     def _advance_backward_module(self) -> None:
         """Set ``backward_module`` to the first module in ``_reversed_order``
         that is NOT in ``backward_done_modules``."""
@@ -230,16 +264,44 @@ class _FSDPRootContext:
     def get_prefetch_next_modules(
         self, module: "FSDPModule", bwd_pass: bool = False
     ) -> List["FSDPModule"]:
-        """Return the next FSDP module to prefetch in forward or backward order."""
-        module_order = list(reversed(self.forward_order)) if bwd_pass else self.forward_order
+        """Return the next FSDP module(s) to prefetch in forward or backward order.
 
-        for module_index, candidate_module in enumerate(module_order):
-            if candidate_module is module:
-                if module_index + 1 >= len(module_order):
-                    return []
-                return [module_order[module_index + 1]]
+        Uses tree-aware logical units so nested FSDPModules (e.g. EP/EDP expert
+        submodules inside a TransformerLayer) are prefetched together with their
+        parent unit rather than delayed by single-module lookahead.
+        """
+        u_idx = self.module_to_unit_idx.get(id(module))
+        if u_idx is None:
+            module_order = list(reversed(self.forward_order)) if bwd_pass else self.forward_order
+            for module_index, candidate_module in enumerate(module_order):
+                if candidate_module is module:
+                    if module_index + 1 >= len(module_order):
+                        return []
+                    return [module_order[module_index + 1]]
+            raise AssertionError("Current module not found in forward module order")
 
-        raise AssertionError("Current module not found in forward module order")
+        targets: List["FSDPModule"] = []
+        if not bwd_pass:
+            cur_unit = self.unit_list[u_idx]
+            seen_self = False
+            for m in cur_unit:
+                if m is module:
+                    seen_self = True
+                elif seen_self:
+                    targets.append(m)
+            next_idx = u_idx + 1
+            if next_idx < len(self.unit_list):
+                targets.extend(self.unit_list[next_idx])
+        else:
+            for m in reversed(self.unit_list[u_idx]):
+                if m is not module and id(m) not in self.backward_done_modules:
+                    targets.append(m)
+            prev_idx = u_idx - 1
+            if prev_idx >= 0:
+                for m in reversed(self.unit_list[prev_idx]):
+                    if id(m) not in self.backward_done_modules:
+                        targets.append(m)
+        return targets
 
     def get_root_module(self):
         """Return the root FSDP module associated with this context."""
@@ -627,6 +689,8 @@ class FSDPModule:
                     "completed gradient reduction before re-initializing FSDP state."
                 )
 
+        unit_list, module_to_unit_idx = _build_prefetch_units(named_forward_modules)
+
         root_context = _FSDPRootContext(
             ag_stream=(
                 torch.cuda.Stream() if enable_unshard_prefetch else torch.cuda.current_stream()
@@ -641,6 +705,8 @@ class FSDPModule:
             enable_unshard_prefetch=enable_unshard_prefetch,
             enable_async_reduce_grad=enable_async_reduce_grad,
             _reversed_order=list(reversed(forward_order)),
+            unit_list=unit_list,
+            module_to_unit_idx=module_to_unit_idx,
             bucket_allocator=bucket_allocator,
         )
         setattr(self, "_fsdp_state", _FSDPState())
@@ -880,7 +946,11 @@ class FSDPModule:
                 if grad is not None:
                     params_with_grad.append(param)
                 grad_added = getattr(param, "grad_added_to_main_grad", False)
-                recorded = getattr(param, "_mfsdp_recorded_te_wgrad", False)
+                recorded = (
+                    getattr(param, "_mfsdp_recorded_te_wgrad", False)
+                    and getattr(self, "_fsdp_cg_installed", False)
+                    and getattr(self, "_fsdp_pre_backward_done", False)
+                )
 
                 if grad_added or recorded:
                     if param.grad is not None:
