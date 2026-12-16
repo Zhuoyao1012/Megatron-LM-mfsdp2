@@ -155,6 +155,8 @@ def mfsdp_post_forward_hook(module: nn.Module, *unused):
         and module.cuda_graph_compatible
     ):
         ctx.cuda_graph_runner.record_module_output(module, unused[-1])
+    if not module._fsdp_state.reshard_after_forward:
+        return
     if ctx.backward_phase and id(module) == ctx.backward_module:
         return
     module.reshard()
@@ -305,6 +307,7 @@ def mfsdp_post_backward_final_callback(root_module: nn.Module):
     # ---- clear fine-grained pre-backward flags -------------------------
     for module in ctx.forward_order:
         module._fsdp_pre_backward_done = False
+        module.post_backward_issued = False
 
     # ---- trace → optimized transition (first micro-batch only) --------
     if isinstance(ctx.bucket_allocator, TracePoolAllocator):

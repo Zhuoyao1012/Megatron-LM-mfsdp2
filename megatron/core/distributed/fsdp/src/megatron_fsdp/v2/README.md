@@ -240,12 +240,14 @@ overlap (prefetch/unshard pipelining) is not applicable.
 ### `fully_shard()` API Parameters
 
 The following PyTorch FSDP2-compatible parameters are present in the function
-signature but are **not supported yet**. Passing any of them raises
-`NotImplementedError`:
+signature with partial or no support yet:
 
-- `reshard_after_forward`
-- `shard_placement_fn`; all parameters currently use `Shard(0)` on the DP dimension
-- `offload_policy`; CPU offloading is not supported
+- `reshard_after_forward`: `bool` (`True`/`False`) and `None` are supported;
+  only integer values raise `NotImplementedError`
+- `shard_placement_fn`: not supported yet (raises `NotImplementedError`); all
+  parameters currently use `Shard(0)` on the DP dimension
+- `offload_policy`: not supported yet (raises `NotImplementedError`); CPU
+  offloading is not supported
 
 ### Hardware & Platform
 

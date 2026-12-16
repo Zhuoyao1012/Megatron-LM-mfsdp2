@@ -33,7 +33,7 @@ def fully_shard(
     module: nn.Module,
     *,
     mesh: Optional[DeviceMesh] = None,
-    reshard_after_forward: Optional[bool | int] = None,  # TODO: implement
+    reshard_after_forward: Optional[bool | int] = None,
     shard_placement_fn: Optional[
         Callable[[nn.Parameter], Optional[Shard]]
     ] = None,  # TODO: implement
@@ -64,6 +64,10 @@ def fully_shard(
     5. Replaces module parameters with DTensor representations
 
     Args:
+        reshard_after_forward: Whether to reshard parameters after forward.
+            ``None`` defaults to ``True`` (ZeRO-3 / full sharding). ``False``
+            keeps parameters unsharded after forward until post-backward
+            (ZeRO-2 style). Integer values are not yet supported.
         enable_full_iteration_cuda_graph: If ``True``, keep graph-visible FSDP
             optimizer gradient objects stable across full-iteration graph replay.
         fine_grained_hooks: If ``True``, register pre-forward/backward hooks
@@ -80,8 +84,21 @@ def fully_shard(
             pre-hook.  The caller must invoke the final callback manually
             (used by the 1F1B EP overlap schedule).
     """
+    if reshard_after_forward is None:
+        reshard_after_fwd = True
+    elif isinstance(reshard_after_forward, bool):
+        reshard_after_fwd = reshard_after_forward
+    elif isinstance(reshard_after_forward, int):
+        raise NotImplementedError(
+            "Megatron FSDP v2 does not support integer `reshard_after_forward` yet."
+        )
+    else:
+        raise TypeError(
+            f"`reshard_after_forward` must be a bool, int, or None, "
+            f"got {type(reshard_after_forward).__name__}."
+        )
+
     unsupported_args = {
-        "reshard_after_forward": reshard_after_forward,
         "shard_placement_fn": shard_placement_fn,
         "offload_policy": offload_policy,
     }
@@ -130,6 +147,7 @@ def fully_shard(
         bucket_allocator=bucket_allocator,
         enable_cuda_graph=enable_cuda_graph,
         enable_full_iteration_cuda_graph=enable_full_iteration_cuda_graph,
+        reshard_after_forward=reshard_after_fwd,
     )
     module._init_param_main_grad_func()
 

@@ -85,6 +85,7 @@ class _FSDPState:
         self._post_backward_callback_queued = False
         self.enable_cuda_graph: bool = False
         self.enable_full_iteration_cuda_graph: bool = False
+        self.reshard_after_forward: bool = True
 
 
 @dataclass
@@ -139,6 +140,9 @@ class _FSDPRootContext:
 
     unshard_pending_post: Dict[int, Set[bool]] = field(default_factory=dict)
     """Maps module_id -> forward/backward post-unshard phases awaiting completion."""
+
+    unshard_post_done: Dict[int, Set[bool]] = field(default_factory=dict)
+    """Maps module_id -> forward/backward post-unshard phases completed while unsharded."""
 
     enable_unshard_prefetch: bool = True
     """Whether to prefetch (pipeline) parameter unshard for upcoming modules."""
@@ -274,6 +278,15 @@ class FSDPModule:
             return False
         return True
 
+    def _reshard_if_unsharded(self) -> None:
+        """Reshard this module if any parameter group still holds unsharded weights."""
+        if any(
+            pg.has_unsharded_weight_buffers(bwd_pass=False)
+            or pg.has_unsharded_weight_buffers(bwd_pass=True)
+            for pg in self._fsdp_param_groups
+        ):
+            self.reshard()
+
     def release_memory_pool(self) -> None:
         """Release all persistent communication-buffer memory and any CUDA graphs.
 
@@ -290,6 +303,7 @@ class FSDPModule:
         ctx = self._fsdp_root_context
         allocator = ctx.bucket_allocator
         for module in self._get_fsdp_modules(recursive=True):
+            module._reshard_if_unsharded()
             for pg in module._fsdp_param_groups:
                 pg.release_grad_buffer()
 
@@ -375,6 +389,9 @@ class FSDPModule:
         """
         ctx = self._fsdp_root_context
 
+        for module in self._get_fsdp_modules(recursive=True):
+            module._reshard_if_unsharded()
+
         # Collect (buffer, nbytes) pairs, largest first
         entries: List[Tuple[Any, int]] = []
         for module in self._get_fsdp_modules(recursive):
@@ -402,6 +419,12 @@ class FSDPModule:
         for module in self._get_fsdp_modules(recursive):
             for pg in module._fsdp_param_groups:
                 pg._rebuild_dist_views()
+
+        # Ensure any remaining modules in the root context are resharded before
+        # tearing down shared allocator slots.
+        if self._fsdp_state._is_root:
+            for module in ctx.forward_order:
+                module._reshard_if_unsharded()
 
         # Release allocator slots (always — no CPU cost)
         if isinstance(ctx.bucket_allocator, TracePoolAllocator):
@@ -588,6 +611,7 @@ class FSDPModule:
         bucket_allocator: BucketAllocator,
         enable_cuda_graph: bool = False,
         enable_full_iteration_cuda_graph: bool = False,
+        reshard_after_forward: bool = True,
     ):
         """Initialize FSDP state and mark nested FSDP modules as non-root.
 
@@ -638,6 +662,7 @@ class FSDPModule:
             reduce_grad_buckets={id(module): [] for module in forward_order},
             unshard_done_events={id(module): None for module in forward_order},
             unshard_pending_post={id(module): set() for module in forward_order},
+            unshard_post_done={id(module): set() for module in forward_order},
             enable_unshard_prefetch=enable_unshard_prefetch,
             enable_async_reduce_grad=enable_async_reduce_grad,
             _reversed_order=list(reversed(forward_order)),
@@ -645,6 +670,7 @@ class FSDPModule:
         )
         setattr(self, "_fsdp_state", _FSDPState())
         self._fsdp_state.enable_full_iteration_cuda_graph = enable_full_iteration_cuda_graph
+        self._fsdp_state.reshard_after_forward = reshard_after_forward
         setattr(self, "_fsdp_root_context", root_context)
 
         module_idx = 0
@@ -713,6 +739,9 @@ class FSDPModule:
                 param_group.has_unsharded_weight_buffers(bwd_pass=bwd_pass)
                 for param_group in module._fsdp_param_groups
             ):
+                post_done = ctx.unshard_post_done.get(id(module))
+                if post_done is None or bwd_pass not in post_done:
+                    ctx.unshard_pending_post[id(module)].add(bwd_pass)
                 continue
             if bwd_pass and id(module) in ctx.backward_done_modules:
                 continue  # Skip prefetch for modules whose backward is already done
@@ -779,6 +808,7 @@ class FSDPModule:
             for _, param_group in self._named_param_groups:
                 param_group.post_unshard(bwd_pass=bwd_pass)
             pending_post.remove(bwd_pass)
+            ctx.unshard_post_done.setdefault(id(self), set()).add(bwd_pass)
 
         # Replace module parameters with unsharded versions
         for param_names, param_group in self._named_param_groups:
@@ -808,6 +838,9 @@ class FSDPModule:
                 _replace_module_parameter(self, name, dist_param)
         ctx.unshard_done_events[id(self)] = None  # Clear unshard event for this module
         pending_post.clear()
+        post_done = ctx.unshard_post_done.get(id(self))
+        if post_done is not None:
+            post_done.clear()
         torch.cuda.nvtx.range_pop()
 
     def _wait_for_previous_async_reduce_grad(self):
@@ -880,7 +913,11 @@ class FSDPModule:
                 if grad is not None:
                     params_with_grad.append(param)
                 grad_added = getattr(param, "grad_added_to_main_grad", False)
-                recorded = getattr(param, "_mfsdp_recorded_te_wgrad", False)
+                recorded = (
+                    getattr(param, "_mfsdp_recorded_te_wgrad", False)
+                    and getattr(self, "_fsdp_cg_installed", False)
+                    and getattr(self, "_fsdp_pre_backward_done", False)
+                )
 
                 if grad_added or recorded:
                     if param.grad is not None:
