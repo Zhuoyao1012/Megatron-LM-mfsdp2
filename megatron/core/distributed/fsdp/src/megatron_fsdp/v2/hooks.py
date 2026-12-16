@@ -155,7 +155,7 @@ def mfsdp_post_forward_hook(module: nn.Module, *unused):
         and module.cuda_graph_compatible
     ):
         ctx.cuda_graph_runner.record_module_output(module, unused[-1])
-    if ctx.backward_phase and id(module) == ctx.backward_module:
+    if _is_activation_recompute(module) and id(module) not in ctx.backward_done_modules:
         return
     module.reshard()
 
