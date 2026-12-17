@@ -508,8 +508,9 @@ class FsdpModule:
             # part of any active CUDA-graph capture. A stream only joins the
             # capture via this wait_stream edge; without it the first allocation on
             # the reduce-scatter stream falls back to a raw cudaMalloc, which is
-            # illegal during capture. Later modules are covered by the post-copy
-            # fork each preceding module issues before its collective.
+            # illegal during capture. Each module's _reduce_gradient_groups() also
+            # forks reduce_scatter_stream from current_stream before allocating
+            # partial_grad, copying gradients, and launching the collective.
             context.reduce_scatter_stream.wait_stream(current_stream)
 
         self.unshard(prefetch="backward")
@@ -528,18 +529,21 @@ class FsdpModule:
             reduce_scatter_stream = context.reduce_scatter_stream
             current_stream = context.current_stream()
 
-            for group in self._parameter_groups:
-                if not group.requires_grad:
-                    continue
+            grad_groups = [group for group in self._parameter_groups if group.requires_grad]
+            if not grad_groups:
+                return
 
-                with torch.cuda.stream(reduce_scatter_stream):
+            # Order reduce_scatter_stream after backward wgrad kernels on
+            # current_stream, then allocate partial_grad, copy grads, and launch
+            # the collective strictly on reduce_scatter_stream. This avoids
+            # stalling current_stream on reduce_scatter_stream while keeping
+            # partial_grad allocation/free on reduce_scatter_stream for
+            # unified-stream buffer reuse, CUDA graphs, and symmetric memory.
+            reduce_scatter_stream.wait_stream(current_stream)
+            with torch.cuda.stream(reduce_scatter_stream):
+                for group in grad_groups:
                     partial_grad = group.allocate_partial_grad_buffer()
-
-                current_stream.wait_stream(reduce_scatter_stream)
-                group.copy_gradients_to_partial_buffer(partial_grad)
-
-                reduce_scatter_stream.wait_stream(current_stream)
-                with torch.cuda.stream(reduce_scatter_stream):
+                    group.copy_gradients_to_partial_buffer(partial_grad)
                     group.reduce_partial_gradients(
                         partial_grad, is_last_microbatch=self.context.is_last_microbatch
                     )
