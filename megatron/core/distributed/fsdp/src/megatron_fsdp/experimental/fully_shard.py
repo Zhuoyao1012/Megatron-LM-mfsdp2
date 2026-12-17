@@ -134,7 +134,8 @@ def fully_shard(
             the expert-data-parallel mesh alone therefore divides by too little, and
             ``grad_divisor=ep_size`` makes up the difference. Dense parameters see only
             their own rank's tokens and need no divisor.
-        schedule_policy: Communication scheduling policy for this FSDP module.
+        schedule_policy: Communication scheduling policy for this FSDP module
+            (all-gather prefetch budgets and ``reshard_after_forward``).
         register_hooks: Whether to register the automatic forward and backward execution
             hooks on ``module``. Disable this when an external scheduler invokes the
             corresponding FSDP lifecycle methods explicitly. The state-dict safety hook

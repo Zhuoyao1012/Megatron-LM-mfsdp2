@@ -322,6 +322,9 @@ class FsdpParameterGroup:
         self._model_weight_is_stale = (
             self.post_optimizer_model_weight.placements != self.model_weight.placements
         )
+        owning_module = self._owning_module()
+        if owning_module is not None and getattr(owning_module, "_unshard_event", None) is not None:
+            owning_module.reshard()
 
     def unshard_parameters(self) -> None:
         """Install full parameters for local compute."""

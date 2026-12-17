@@ -16,12 +16,19 @@ from torch.utils.checkpoint import checkpoint
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     Placements,
+    SchedulePolicy,
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
     microbatch,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+    FsdpParameterGroup,
+)
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
+    chunk_metadata_by_fqn,
+)
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
 from tests.unit_tests.distributed.mfsdp_v2.profiler_utils import collect_linked_event_groups
 
@@ -960,3 +967,258 @@ def test_non_leaf_parameter_view_survives_storage_resize(distributed_setup):
     assert group.main_grad is not None
     assert group._unsharded_model_weight is not None
     assert group._unsharded_model_weight.local_buffer.untyped_storage().nbytes() == 0
+
+
+def test_reshard_after_forward_false_reduces_allgathers_and_matches_grads(
+    distributed_setup, monkeypatch
+):
+    """reshard_after_forward=False avoids backward all-gathers and matches reference grads."""
+    device = distributed_setup.device
+    world_size = distributed_setup.world_size
+    mesh = init_device_mesh("cuda", (world_size,), mesh_dim_names=("dp",))
+    placements = _flat_placements()
+
+    torch.manual_seed(42)
+    ref_model = TinyModel().to(device=device, dtype=torch.bfloat16)
+    keep_model = TinyModel().to(device=device, dtype=torch.bfloat16)
+    keep_model.load_state_dict(ref_model.state_dict())
+
+    with fully_shard_context(device=device):
+        fully_shard(ref_model.fc1, mesh=mesh, placements=placements)
+        fully_shard(ref_model.fc2, mesh=mesh, placements=placements)
+        fully_shard(ref_model, mesh=mesh, placements=placements)
+
+    keep_policy = SchedulePolicy(reshard_after_forward=False)
+    with fully_shard_context(device=device):
+        fully_shard(keep_model.fc1, mesh=mesh, placements=placements)
+        fully_shard(keep_model.fc2, mesh=mesh, placements=placements, schedule_policy=keep_policy)
+        fully_shard(keep_model, mesh=mesh, placements=placements, schedule_policy=keep_policy)
+
+    unshard_calls = 0
+    ag_calls = 0
+    orig_unshard = FsdpParameterGroup.unshard_parameters
+    orig_ag = dist.all_gather_into_tensor
+
+    def _count_unshard(self):
+        nonlocal unshard_calls
+        unshard_calls += 1
+        return orig_unshard(self)
+
+    def _count_ag(*args, **kwargs):
+        nonlocal ag_calls
+        ag_calls += 1
+        return orig_ag(*args, **kwargs)
+
+    monkeypatch.setattr(FsdpParameterGroup, "unshard_parameters", _count_unshard)
+    monkeypatch.setattr(dist, "all_gather_into_tensor", _count_ag)
+
+    torch.manual_seed(123 + distributed_setup.rank)
+    x = torch.randn(4, 8, device=device, dtype=torch.bfloat16)
+
+    # Run reference (reshard_after_forward=True): fc1 + fc2 each unshard in fwd and bwd -> 4.
+    ref_out = ref_model(x)
+    ref_out.float().sum().backward()
+    ref_unshard_calls = unshard_calls
+    ref_ag_calls = ag_calls
+
+    # Run keep_model (fc2 has reshard_after_forward=False): fc1 unshards 2x, fc2 unshards 1x -> 3.
+    unshard_calls = 0
+    ag_calls = 0
+    keep_out = keep_model(x)
+    torch.testing.assert_close(keep_out, ref_out)
+
+    # fc2 stayed unsharded after forward; fc1 was resharded.
+    assert keep_model.fc2._unshard_event is not None
+    assert keep_model.fc1._unshard_event is None
+
+    keep_out.float().sum().backward()
+    keep_unshard_calls = unshard_calls
+    keep_ag_calls = ag_calls
+
+    # Post-backward must still reshard fc2.
+    assert keep_model.fc2._unshard_event is None
+    assert ref_unshard_calls == 4
+    assert keep_unshard_calls == 3
+    if world_size > 1:
+        assert keep_ag_calls < ref_ag_calls, (
+            f"Expected fewer all-gathers with reshard_after_forward=False: "
+            f"keep={keep_ag_calls}, ref={ref_ag_calls}"
+        )
+
+    for p_ref, p_keep in zip(ref_model.parameters(), keep_model.parameters()):
+        torch.testing.assert_close(p_keep.grad.to_local(), p_ref.grad.to_local())
+
+
+def test_reshard_after_forward_false_multistep_and_skipped_backward(distributed_setup):
+    """Multi-step training and skipped-backward optimizer steps must never serve stale weights."""
+    device = distributed_setup.device
+    mesh = init_device_mesh("cuda", (distributed_setup.world_size,), mesh_dim_names=("dp",))
+    placements = _flat_placements()
+    keep_policy = SchedulePolicy(reshard_after_forward=False)
+
+    # 1. Multi-step training with fully_shard_optimizer matches an unsharded baseline.
+    torch.manual_seed(7)
+    baseline = TinyModel().to(device=device, dtype=torch.bfloat16)
+    model = TinyModel().to(device=device, dtype=torch.bfloat16)
+    model.load_state_dict(baseline.state_dict())
+
+    with fully_shard_context(device=device):
+        fully_shard(model.fc1, mesh=mesh, placements=placements, schedule_policy=keep_policy)
+        fully_shard(model.fc2, mesh=mesh, placements=placements, schedule_policy=keep_policy)
+        fully_shard(model, mesh=mesh, placements=placements, schedule_policy=keep_policy)
+
+    baseline_opt = torch.optim.SGD(baseline.parameters(), lr=0.1, foreach=False)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1, foreach=False)
+    fully_shard_optimizer(opt)
+
+    torch.manual_seed(99)
+    x = torch.randn(4, 8, device=device, dtype=torch.bfloat16)
+    for _ in range(3):
+        baseline_opt.zero_grad(set_to_none=True)
+        opt.zero_grad(set_to_none=True)
+        base_out = baseline(x)
+        out = model(x)
+        torch.testing.assert_close(out, base_out, rtol=1e-2, atol=1e-2)
+        base_out.float().sum().backward()
+        out.float().sum().backward()
+        baseline_opt.step()
+        opt.step()
+        assert model.fc1._unshard_event is None
+        assert model.fc2._unshard_event is None
+
+    # 2. Skipped backward followed by optimizer.step() (with fully_shard_optimizer) must reshard
+    # and reflect updated weights on the next forward.
+    out_before = model(x).detach()
+    assert model.fc1._unshard_event is not None
+    assert model.fc2._unshard_event is not None
+    # Step without running backward (reusing existing grads from last step).
+    opt.step()
+    assert model.fc1._unshard_event is None
+    assert model.fc2._unshard_event is None
+    out_after = model(x).detach()
+    assert not torch.allclose(out_before, out_after), "Weights stayed stale after optimizer.step()."
+
+    # 3. Skipped backward followed by direct main_weight update (no fully_shard_optimizer, aliased
+    # main_weight == model_weight) must still fetch fresh weights on the next forward.
+    fp32_model = TinyModel().to(device=device, dtype=torch.float32)
+    with fully_shard_context(device=device):
+        fully_shard(
+            fp32_model.fc1,
+            mesh=mesh,
+            placements=placements,
+            mixed_precision_policy=MixedPrecisionPolicy(
+                main_params_dtype=torch.float32, main_grads_dtype=torch.float32
+            ),
+            schedule_policy=keep_policy,
+        )
+        fully_shard(
+            fp32_model.fc2,
+            mesh=mesh,
+            placements=placements,
+            mixed_precision_policy=MixedPrecisionPolicy(
+                main_params_dtype=torch.float32, main_grads_dtype=torch.float32
+            ),
+            schedule_policy=keep_policy,
+        )
+    fp32_opt = torch.optim.SGD(fp32_model.parameters(), lr=0.5)
+    x_fp32 = torch.randn(4, 8, device=device, dtype=torch.float32)
+    fp32_opt.zero_grad(set_to_none=True)
+    fp32_model(x_fp32).sum().backward()
+    fp32_opt.step()
+
+    # Forward without backward leaves fc1/fc2 unsharded, then optimizer.step() updates main_weight
+    # directly without calling sync_model_weight_from_main_weight.
+    fp32_before = fp32_model(x_fp32).detach()
+    assert fp32_model.fc1._unshard_event is not None
+    fp32_opt.step()
+    fp32_after = fp32_model(x_fp32).detach()
+    assert not torch.allclose(
+        fp32_before, fp32_after
+    ), "Next forward served stale unsharded weights after skipped backward."
+
+
+def test_reshard_after_forward_false_no_grad_eval_and_state_dict(distributed_setup):
+    """no_grad/inference_mode eval and state_dict/chunk_metadata_by_fqn must work with reshard_after_forward=False."""
+    device = distributed_setup.device
+    mesh = init_device_mesh("cuda", (distributed_setup.world_size,), mesh_dim_names=("dp",))
+    placements = _flat_placements()
+    keep_policy = SchedulePolicy(reshard_after_forward=False)
+
+    model = TinyModel().to(device=device, dtype=torch.bfloat16)
+    with fully_shard_context(device=device):
+        fully_shard(model.fc1, mesh=mesh, placements=placements, schedule_policy=keep_policy)
+        fully_shard(model.fc2, mesh=mesh, placements=placements, schedule_policy=keep_policy)
+        fully_shard(model, mesh=mesh, placements=placements, schedule_policy=keep_policy)
+
+    expected_fqns = {name for name, _ in model.named_parameters()}
+    x = torch.randn(4, 8, device=device, dtype=torch.bfloat16)
+
+    # 1. torch.no_grad() and torch.inference_mode() must always reshard after forward.
+    with torch.no_grad():
+        _ = model(x)
+    assert model.fc1._unshard_event is None
+    assert model.fc2._unshard_event is None
+    assert all(isinstance(p, DTensor) for p in model.parameters())
+
+    with torch.inference_mode():
+        _ = model(x)
+    assert model.fc1._unshard_event is None
+    assert model.fc2._unshard_event is None
+    assert all(isinstance(p, DTensor) for p in model.parameters())
+
+    # 2. Grad-enabled forward (no backward): chunk_metadata_by_fqn works even while unsharded,
+    # and state_dict() reshards and returns sharded DTensors.
+    _ = model(x)
+    assert model.fc1._unshard_event is not None
+    assert model.fc2._unshard_event is not None
+
+    metadata = chunk_metadata_by_fqn(model)
+    assert set(metadata.keys()) == expected_fqns
+
+    sd = model.state_dict()
+    assert set(sd.keys()) == expected_fqns
+    assert all(isinstance(v, DTensor) for v in sd.values())
+    assert model.fc1._unshard_event is None
+    assert model.fc2._unshard_event is None
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True], ids=["non_reentrant", "reentrant"])
+def test_reshard_after_forward_false_with_activation_recompute(distributed_setup, use_reentrant):
+    """reshard_after_forward=False should compose cleanly with activation recomputation."""
+    device = distributed_setup.device
+    mesh = init_device_mesh("cuda", (distributed_setup.world_size,), mesh_dim_names=("dp",))
+    placements = _flat_placements()
+    keep_policy = SchedulePolicy(reshard_after_forward=False)
+
+    torch.manual_seed(11)
+    ref_model = CheckpointedTinyModel(use_reentrant=use_reentrant).to(
+        device=device, dtype=torch.bfloat16
+    )
+    keep_model = CheckpointedTinyModel(use_reentrant=use_reentrant).to(
+        device=device, dtype=torch.bfloat16
+    )
+    keep_model.load_state_dict(ref_model.state_dict())
+
+    with fully_shard_context(device=device):
+        fully_shard(ref_model.fc1, mesh=mesh, placements=placements)
+        fully_shard(ref_model.fc2, mesh=mesh, placements=placements)
+        fully_shard(ref_model, mesh=mesh, placements=placements)
+
+    with fully_shard_context(device=device):
+        fully_shard(keep_model.fc1, mesh=mesh, placements=placements, schedule_policy=keep_policy)
+        fully_shard(keep_model.fc2, mesh=mesh, placements=placements, schedule_policy=keep_policy)
+        fully_shard(keep_model, mesh=mesh, placements=placements, schedule_policy=keep_policy)
+
+    torch.manual_seed(33 + distributed_setup.rank)
+    x = torch.randn(4, 8, device=device, dtype=torch.bfloat16, requires_grad=True)
+    ref_out = ref_model(x)
+    keep_out = keep_model(x)
+    torch.testing.assert_close(keep_out, ref_out)
+
+    ref_out.float().sum().backward()
+    keep_out.float().sum().backward()
+
+    assert keep_model.fc1._unshard_event is None
+    assert keep_model.fc2._unshard_event is None
+    for p_ref, p_keep in zip(ref_model.parameters(), keep_model.parameters()):
+        torch.testing.assert_close(p_keep.grad.to_local(), p_ref.grad.to_local())
