@@ -304,3 +304,98 @@ def test_prefetch_size_zero_disables_allgather_overlap(distributed_setup):
         not any(event_groups_overlap(allgather, gemm) for gemm in gemm_groups)
         for allgather in allgather_groups
     ), "All-gathers overlapped GEMM compute despite zero prefetch budgets."
+
+
+def test_reduce_gradient_groups_does_not_wait_on_rs_stream(distributed_setup, monkeypatch):
+    """Packing and reducing grads on reduce_scatter_stream must not stall compute and must match reference grads."""
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+        FsdpParameterGroup,
+    )
+
+    device = distributed_setup.device
+    world_size = distributed_setup.world_size
+    mesh = init_device_mesh("cuda", (world_size,), mesh_dim_names=("dp",))
+
+    torch.manual_seed(42)
+    ref_model = MultiChildModel(dim=64, num_children=2).to(device=device, dtype=torch.bfloat16)
+    model = MultiChildModel(dim=64, num_children=2).to(device=device, dtype=torch.bfloat16)
+    model.load_state_dict(ref_model.state_dict())
+
+    with fully_shard_context(device=device) as ctx:
+        for layer in model.layers:
+            fully_shard(layer, mesh=mesh, placements=_flat_placements())
+        fully_shard(model, mesh=mesh, placements=_flat_placements())
+
+    torch.manual_seed(123 + distributed_setup.rank)
+    x = torch.randn(4, 64, device=device, dtype=torch.bfloat16)
+    ref_out = ref_model(x)
+    out = model(x)
+    torch.testing.assert_close(out, ref_out)
+
+    # Track stream ordering inside _reduce_gradient_groups:
+    # 1. current_stream must not wait on reduce_scatter_stream (preserves RS overlap).
+    # 2. partial_grad must be allocated and copied on reduce_scatter_stream.
+    waited_in_reduce = 0
+    reduce_calls = 0
+    alloc_streams: list[torch.cuda.Stream] = []
+    copy_streams: list[torch.cuda.Stream] = []
+    in_reduce = False
+
+    orig_reduce = FsdpModule._reduce_gradient_groups
+    orig_wait_stream = torch.cuda.Stream.wait_stream
+    orig_alloc = FsdpParameterGroup.allocate_partial_grad_buffer
+    orig_copy = FsdpParameterGroup.copy_gradients_to_partial_buffer
+
+    def _wrap_reduce(self):
+        nonlocal in_reduce, reduce_calls
+        reduce_calls += 1
+        in_reduce = True
+        try:
+            return orig_reduce(self)
+        finally:
+            in_reduce = False
+
+    def _spy_wait_stream(self, stream):
+        nonlocal waited_in_reduce
+        if (
+            in_reduce
+            and self == torch.cuda.current_stream(device)
+            and stream == ctx.reduce_scatter_stream
+        ):
+            waited_in_reduce += 1
+        return orig_wait_stream(self, stream)
+
+    def _spy_alloc(self):
+        if in_reduce:
+            alloc_streams.append(torch.cuda.current_stream(device))
+        return orig_alloc(self)
+
+    def _spy_copy(self, partial_grad):
+        if in_reduce:
+            copy_streams.append(torch.cuda.current_stream(device))
+        return orig_copy(self, partial_grad)
+
+    monkeypatch.setattr(FsdpModule, "_reduce_gradient_groups", _wrap_reduce)
+    monkeypatch.setattr(torch.cuda.Stream, "wait_stream", _spy_wait_stream)
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", _spy_alloc)
+    monkeypatch.setattr(FsdpParameterGroup, "copy_gradients_to_partial_buffer", _spy_copy)
+
+    ref_out.float().sum().backward()
+    out.float().sum().backward()
+
+    assert reduce_calls == 3, f"Expected 3 _reduce_gradient_groups calls, got {reduce_calls}"
+    assert waited_in_reduce == 0, (
+        f"current_stream waited on reduce_scatter_stream {waited_in_reduce} times inside _reduce_gradient_groups"
+    )
+    assert len(alloc_streams) == 3 and all(s == ctx.reduce_scatter_stream for s in alloc_streams)
+    assert len(copy_streams) == 3 and all(s == ctx.reduce_scatter_stream for s in copy_streams)
+
+    # Verify the reduced gradients match the averaged reference gradients numerically.
+    for ref_param, fsdp_param in zip(ref_model.parameters(), model.parameters()):
+        assert ref_param.grad is not None
+        assert fsdp_param.grad is not None
+        expected_grad = ref_param.grad.clone()
+        if world_size > 1:
+            dist.all_reduce(expected_grad, op=dist.ReduceOp.AVG)
+        torch.testing.assert_close(fsdp_param.grad.full_tensor(), expected_grad, rtol=1e-2, atol=1e-2)

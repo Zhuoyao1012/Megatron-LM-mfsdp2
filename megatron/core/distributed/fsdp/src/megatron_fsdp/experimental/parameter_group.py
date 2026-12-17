@@ -389,7 +389,14 @@ class FsdpParameterGroup:
         """Pack full local gradients into an existing reduce-scatter input buffer."""
         # A future fused-wgrad path can write directly into these buffer views.
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            partial_grad.get_local_tensor(index).copy_(fsdp_parameter.unsharded.grad)
+            grad = fsdp_parameter.unsharded.grad
+            assert grad is not None
+            partial_grad.get_local_tensor(index).copy_(grad)
+            # The copy may run on reduce_scatter_stream while autograd produced
+            # ``grad`` on the compute stream. Record the copy's stream before
+            # releasing ``grad`` so the caching allocator does not reuse its
+            # storage before the copy finishes.
+            grad.record_stream(torch.cuda.current_stream(grad.device))
             fsdp_parameter.unsharded.grad = None
 
     def _has_sharded_grads(self) -> bool:
