@@ -104,9 +104,9 @@ def chunk_metadata_by_fqn(model: nn.Module) -> dict[str, ChunkStorageMetadata]:
             continue
         for parameter_group in module.parameter_groups:
             for index, fsdp_parameter in enumerate(parameter_group.fsdp_parameters):
-                metadata_by_parameter[fsdp_parameter.sharded] = _dbuffer_chunk_metadata(
-                    parameter_group.main_weight, index
-                )
+                chunk = _dbuffer_chunk_metadata(parameter_group.main_weight, index)
+                metadata_by_parameter[fsdp_parameter.sharded] = chunk
+                metadata_by_parameter[fsdp_parameter.unsharded] = chunk
     # Tied parameters share one nn.Parameter under several FQNs, and the state dict carries an
     # entry for each of them, so iterate without deduplicating.
     return {

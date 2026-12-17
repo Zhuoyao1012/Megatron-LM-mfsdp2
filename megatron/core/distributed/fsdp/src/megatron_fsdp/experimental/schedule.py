@@ -21,12 +21,20 @@ from dataclasses import dataclass
 class SchedulePolicy:
     """Control communication scheduling for one FSDP module.
 
-    ``None`` prefetches one successor, preserving the default behavior. ``0``
-    disables prefetching. Positive values specify parameter-element budgets.
+    ``forward_prefetch_size`` and ``backward_prefetch_size`` control all-gather
+    prefetching: ``None`` prefetches one successor (default), ``0`` disables
+    prefetching, and positive values specify parameter-element budgets.
+
+    ``reshard_after_forward`` controls whether full parameters are resharded at
+    the end of forward. Setting it to ``False`` keeps parameters unsharded until
+    backward finishes (avoiding the backward all-gather), except when gradients
+    are disabled (e.g. ``torch.no_grad()`` / ``torch.inference_mode()``), where
+    parameters are always resharded after forward.
     """
 
     forward_prefetch_size: int | None = None
     backward_prefetch_size: int | None = None
+    reshard_after_forward: bool = True
 
     def __post_init__(self) -> None:
         """Validate non-negative prefetch budgets."""

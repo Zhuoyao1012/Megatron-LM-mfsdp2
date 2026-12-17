@@ -182,6 +182,11 @@ class FsdpModule:
     # ``None`` lets pre_forward enqueue an all-gather unless an earlier FsdpModule
     # already prefetched this module.
     _unshard_event: torch.cuda.Event | None
+    # Whether this module intentionally remained unsharded at the end of forward
+    # because ``reshard_after_forward=False``. Cleared on reshard or pre_backward;
+    # if still set on the next non-recomputing pre_forward, backward was skipped
+    # and the module reshards before unsharding fresh weights.
+    _unsharded_after_forward: bool
     # ``phase`` is FORWARD between pre_forward() and post_forward(), BACKWARD
     # between pre_backward() and post_backward(), and RESTING otherwise. The only
     # exception is non-reentrant activation recomputation: it runs between pre_backward()
@@ -206,6 +211,7 @@ class FsdpModule:
         self._is_root = False
         self._name = None
         self._unshard_event = None
+        self._unsharded_after_forward = False
         self._phase = FsdpModule.Phase.RESTING
         self._schedule_policy = schedule_policy
         owned_parameters = _collect_owned_parameters(self)
@@ -239,10 +245,11 @@ class FsdpModule:
                 if group.requires_grad
             )
         )
-        # The state-dict safety hook is registered unconditionally. It is still
-        # required to keep loading a state dict safe when ``register_hooks`` is
-        # False (i.e. execution hooks are disabled), so it must not be turned off
-        # together with the auto-execution hooks below.
+        # The state-dict safety hooks are registered unconditionally. They are still
+        # required to keep reading/loading a state dict safe when ``register_hooks``
+        # is False (i.e. execution hooks are disabled), so they must not be turned
+        # off together with the auto-execution hooks below.
+        self.register_state_dict_pre_hook(FsdpModule._pre_state_dict)
         self.register_load_state_dict_pre_hook(FsdpModule._pre_load_state_dict)
         if register_hooks:
             self._register_hooks()
@@ -356,8 +363,15 @@ class FsdpModule:
                 )
 
     @staticmethod
+    def _pre_state_dict(module: nn.Module, _prefix: str, _keep_vars: bool) -> None:
+        """Ensure parameters are resharded before reading a state dict."""
+        fsdp_module = cast(FsdpModule, module)
+        if fsdp_module._unshard_event is not None:
+            fsdp_module.reshard()
+
+    @staticmethod
     def _pre_load_state_dict(
-        _module: nn.Module,
+        module: nn.Module,
         _state_dict: dict[str, object],
         _prefix: str,
         local_metadata: dict[str, object],
@@ -374,6 +388,9 @@ class FsdpModule:
                 "load_state_dict(assign=True) is not supported after fully_shard(). "
                 "Load before fully_shard() or use an in-place load path with assign=False."
             )
+        fsdp_module = cast(FsdpModule, module)
+        if fsdp_module._unshard_event is not None:
+            fsdp_module.reshard()
 
     def pre_forward(self) -> None:
         """Prepare full parameters for forward compute and prefetch the next FsdpModule.
@@ -397,6 +414,13 @@ class FsdpModule:
 
         if self.is_root():
             context.allgather_stream.wait_stream(context.current_stream())
+
+        # If this module stayed unsharded after a previous forward (because
+        # reshard_after_forward=False) and a new non-recomputing forward begins
+        # without an intervening backward, reshard first so unshard() fetches
+        # fresh weights rather than serving potentially stale unsharded storage.
+        if not is_recomputing and self._unsharded_after_forward:
+            self.reshard()
 
         self.unshard(prefetch="forward" if not is_recomputing else "none")
 
@@ -461,13 +485,24 @@ class FsdpModule:
             self._unshard_event = allgather_stream.record_event()
 
     def post_forward(self) -> None:
-        """Return parameters to their sharded resting state after forward compute."""
+        """Return parameters to their sharded resting state after forward compute.
+
+        Resharding is skipped during activation recomputation (whose parameters
+        are consumed immediately by backward) and when
+        ``schedule_policy.reshard_after_forward`` is ``False`` while gradients
+        are enabled. When gradients are disabled (e.g. ``torch.no_grad()`` or
+        ``torch.inference_mode()``), no backward will run, so parameters are
+        always resharded.
+        """
         # Recomputed parameters are consumed immediately by this module's
         # backward. Keep them materialized to avoid an unnecessary all-gather;
         # post_backward() will reshard them after gradient reduction.
         is_recomputing = self.phase is FsdpModule.Phase.BACKWARD or _is_in_backward()
         if not is_recomputing:
-            self.reshard()
+            if self._schedule_policy.reshard_after_forward or not torch.is_grad_enabled():
+                self.reshard()
+            else:
+                self._unsharded_after_forward = True
         if self.phase is FsdpModule.Phase.FORWARD:
             self.phase = FsdpModule.Phase.RESTING
         torch.cuda.nvtx.range_pop()
@@ -494,10 +529,12 @@ class FsdpModule:
             for group in self._parameter_groups:
                 group.release_unsharded_storage()
             self._unshard_event = None
+        self._unsharded_after_forward = False
 
     def pre_backward(self) -> None:
         """Prepare full parameters and prefetch the next FsdpModule in backward order."""
         self.phase = FsdpModule.Phase.BACKWARD
+        self._unsharded_after_forward = False
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
         context = self.context
         current_stream = context.current_stream()
